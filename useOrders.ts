@@ -1,0 +1,148 @@
+
+import { useLiveQuery } from "dexie-react-hooks";
+import { v4 as uuidv4 } from "uuid";
+
+import { localDb } from "../db/localDb";
+
+import {
+  syncWrite,
+  completeOrderWithShiftSale,
+  flushPendingWrites,
+} from "../db/syncEngine";
+
+import { useOnlineStatus } from "./useOnlineStatus";
+
+import {
+  Order,
+  CartItem,
+  OrderType,
+  PaymentMethod,
+} from "../types";
+
+export function useOrders() {
+  const isOnline = useOnlineStatus();
+
+  const rawOrders = useLiveQuery(
+    () =>
+      localDb.orders
+        .orderBy("createdAt")
+        .reverse()
+        .toArray(),
+    []
+  );
+
+  const orders: Order[] = rawOrders ?? [];
+  const loading = rawOrders === undefined;
+
+  // ─── PLACE ORDER ────────────────────────────────────────────────────────
+
+  const placeOrder = async (payload: {
+    orderNumber: string;
+    deviceId: string;
+    items: CartItem[];
+    orderType: OrderType;
+    paymentMethod: PaymentMethod;
+    deliveryFee: number;
+    discount: number;
+    cash: number;
+    total: number;
+    shiftId?: string;
+  }): Promise<string> => {
+    const id = uuidv4();
+
+    // Firestore rejects `undefined` values. Keep shiftId optional by
+    // omitting the property entirely when no shift is active.
+    const { shiftId, ...orderFields } = payload;
+
+    const order: Order = {
+      id,
+      ...orderFields,
+      ...(shiftId ? { shiftId } : {}),
+      status: "pending",
+      createdAt: Date.now(),
+    };
+
+    await syncWrite({
+      col: "orders",
+      docId: id,
+      op: "set",
+      payload: order,
+      isOnline,
+    });
+
+    return id;
+  };
+
+  // ─── COMPLETE ORDER ─────────────────────────────────────────────────────
+
+  const markComplete = async (
+    orderId: string
+  ): Promise<void> => {
+    if (isOnline) {
+      // Make sure an offline-created order reaches Firestore
+      // before attempting its completion transaction.
+      const syncResult = await flushPendingWrites();
+
+      if (syncResult.failed > 0) {
+        throw new Error(
+          "Hindi pa kumpleto ang sync. Pakisubukan ulit bago i-complete ang order."
+        );
+      }
+    }
+
+    await completeOrderWithShiftSale(
+      orderId,
+      isOnline
+    );
+  };
+
+  // ─── VOID ORDER ─────────────────────────────────────────────────────────
+
+  const voidOrder = async (
+    orderId: string
+  ): Promise<void> => {
+    await syncWrite({
+      col: "orders",
+      docId: orderId,
+      op: "update",
+      payload: {
+        status: "voided",
+      },
+      isOnline,
+    });
+  };
+
+  // ─── ORDER FILTERS ──────────────────────────────────────────────────────
+
+  const activeOrders = orders
+    .filter((order) => order.status === "pending")
+    .sort((a, b) => a.createdAt - b.createdAt);
+
+  const completedOrders = orders.filter(
+    (order) => order.status === "completed"
+  );
+
+  const todayStr = new Date().toDateString();
+
+  const todayCompleted = completedOrders.filter(
+    (order) =>
+      new Date(order.createdAt).toDateString() === todayStr
+  );
+
+  const todayRevenue = todayCompleted.reduce(
+    (total, order) => total + order.total,
+    0
+  );
+
+  return {
+    orders,
+    loading,
+    activeOrders,
+    completedOrders,
+    todayCompleted,
+    todayRevenue,
+    placeOrder,
+    markComplete,
+    voidOrder,
+  };
+}
